@@ -3,8 +3,9 @@ Explore the DBLP XML dump prior to preprocessing (`data_exploration.py`).
 
 Supports:
 - Full-dump exploration across all DBLP record types and fields (`explore_dump`,
-  `load_exploration`, `head_by_type`, `field_matrix`), keeping only the head of
-  each record type in memory (`records_head.csv`).
+  `load_exploration`, `snippets_by_type`, `field_matrix`), capped to a year
+  window (default 2015-2025) and keeping only the first 3 (head) and last 3
+  (tail) records per record type in memory (`records_snippets.csv`).
 - Visualizing total record counts and attribute/field coverage across all record
   types or for a single record type (`plot_record_type_counts`,
   `plot_attribute_coverage`).
@@ -19,7 +20,7 @@ import re
 import sys
 import unicodedata
 import xml.etree.ElementTree as ET
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import date
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -28,6 +29,7 @@ import pandas as pd
 
 ENTITY = re.compile(rb"&([A-Za-z][A-Za-z0-9]+);")
 YEAR = re.compile(r"\d{4}")
+DEFAULT_MIN_YEAR, DEFAULT_MAX_YEAR = 2015, 2025
 
 RECORD_COLUMNS = (
     "record_type",
@@ -58,6 +60,7 @@ RECORD_COLUMNS = (
     "note",
     "extra_fields",
 )
+SNIPPET_COLUMNS = ("record_type", "snippet_position", *RECORD_COLUMNS[1:])
 SCALAR_TAGS = (
     "title",
     "year",
@@ -308,20 +311,26 @@ def explore_dump(
     source: Path | str,
     output_dir: Path | str,
     retrieved_date: str | None = None,
-    head_per_type: int = 5,
+    head_per_type: int = 3,
+    tail_per_type: int = 3,
+    min_year: int | None = DEFAULT_MIN_YEAR,
+    max_year: int | None = DEFAULT_MAX_YEAR,
+    include_undated: bool = True,
     max_records: int | None = None,
     progress_every: int | None = 500_000,
 ) -> dict[str, object]:
-    # Scans the full dump to compute record-type stats, field coverage, and the head of each record_type.
-    """Stream the DBLP XML dump and build full-coverage stats + head-only DataFrames."""
+    # Scans the dump (capped to min_year..max_year) to compute stats and collect head + tail snippets per record_type.
+    """Stream the DBLP XML dump and build year-capped stats + head/tail snippet DataFrames."""
     source_path = _require_source(source)
     if retrieved_date:
         try:
             date.fromisoformat(retrieved_date)
         except ValueError as error:
             raise ValueError("retrieved_date must use YYYY-MM-DD format") from error
-    if head_per_type < 0:
-        raise ValueError("head_per_type must be >= 0")
+    if head_per_type < 0 or tail_per_type < 0:
+        raise ValueError("head_per_type and tail_per_type must be >= 0")
+    if min_year is not None and max_year is not None and min_year > max_year:
+        raise ValueError("min_year must be <= max_year")
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -337,11 +346,42 @@ def explore_dump(
     invalid_year_by_type: Counter[str] = Counter()
     type_multi_author: Counter[str] = Counter()
     heads: dict[str, list[dict[str, object]]] = defaultdict(list)
+    tail_raw: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=tail_per_type))
 
+    total_scanned = 0
     total_records = 0
+    skipped_out_of_year_range = 0
 
     for element in iter_dblp_elements(source_path, max_records=max_records):
         rtype = element.tag
+        total_scanned += 1
+        if progress_every and total_scanned % progress_every == 0:
+            print(
+                f"  scanned: {total_scanned:,} | kept: {total_records:,}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        year_el = element.find("year")
+        year_val = element_text(year_el) if year_el is not None else ""
+        year_num: int | None = None
+        if year_val:
+            if YEAR.fullmatch(year_val):
+                year_num = int(year_val)
+                if (min_year is not None and year_num < min_year) or (
+                    max_year is not None and year_num > max_year
+                ):
+                    skipped_out_of_year_range += 1
+                    continue
+            else:
+                invalid_year_by_type[rtype] += 1
+                if min_year is not None or max_year is not None:
+                    skipped_out_of_year_range += 1
+                    continue
+        elif (min_year is not None or max_year is not None) and not include_undated:
+            skipped_out_of_year_range += 1
+            continue
+
         total_records += 1
         type_counts[rtype] += 1
 
@@ -359,7 +399,6 @@ def explore_dump(
         seen_tags: set[str] = set()
         author_count = 0
         has_orcid = False
-        year_val: str | None = None
 
         for child in element:
             tag = child.tag
@@ -382,28 +421,23 @@ def explore_dump(
                     field_total_counts[rtype]["author@orcid"] += 1
                     if (rtype, "author@orcid") not in field_examples:
                         field_examples[(rtype, "author@orcid")] = orcid[:160]
-            elif tag == "year" and year_val is None:
-                year_val = element_text(child)
 
         if has_orcid:
             field_record_counts[rtype]["author@orcid"] += 1
         if author_count >= 2:
             type_multi_author[rtype] += 1
-        if year_val:
-            if YEAR.fullmatch(year_val):
-                year_num = int(year_val)
-                if rtype not in min_years or year_num < min_years[rtype]:
-                    min_years[rtype] = year_num
-                if rtype not in max_years or year_num > max_years[rtype]:
-                    max_years[rtype] = year_num
-            else:
-                invalid_year_by_type[rtype] += 1
+        if year_num is not None:
+            if rtype not in min_years or year_num < min_years[rtype]:
+                min_years[rtype] = year_num
+            if rtype not in max_years or year_num > max_years[rtype]:
+                max_years[rtype] = year_num
 
         if head_per_type > 0 and len(heads[rtype]) < head_per_type:
-            heads[rtype].append(extract_record_dict(element))
-
-        if progress_every and total_records % progress_every == 0:
-            print(f"  records scanned: {total_records:,}", file=sys.stderr, flush=True)
+            row = extract_record_dict(element)
+            row["snippet_position"] = "head"
+            heads[rtype].append(row)
+        elif tail_per_type > 0:
+            tail_raw[rtype].append(ET.tostring(element, encoding="unicode"))
 
     sorted_types = sorted(type_counts.items(), key=lambda item: (-item[1], item[0]))
 
@@ -509,27 +543,37 @@ def explore_dump(
         )
     )
 
-    head_rows: list[dict[str, object]] = []
+    snippet_rows: list[dict[str, object]] = []
     for rtype, _ in sorted_types:
-        head_rows.extend(heads.get(rtype, []))
-    head_df = pd.DataFrame(head_rows, columns=list(RECORD_COLUMNS))
+        snippet_rows.extend(heads.get(rtype, []))
+        for raw_xml in tail_raw.get(rtype, ()):
+            row = extract_record_dict(ET.fromstring(raw_xml))
+            row["snippet_position"] = "tail"
+            snippet_rows.append(row)
+    snippets_df = pd.DataFrame(snippet_rows, columns=list(SNIPPET_COLUMNS))
 
     record_types_df.to_csv(out_path / "record_type_summary.csv", index=False)
     fields_df.to_csv(out_path / "field_coverage_by_type.csv", index=False)
-    head_df.to_csv(out_path / "records_head.csv", index=False)
+    snippets_df.to_csv(out_path / "records_snippets.csv", index=False)
 
     outputs = [
         "record_type_summary.csv",
         "field_coverage_by_type.csv",
-        "records_head.csv",
+        "records_snippets.csv",
     ]
     summary: dict[str, object] = {
         "dataset_source": "https://dblp.org/xml/",
         "source_file": source_path.name,
         "retrieval_date": retrieved_date,
+        "total_scanned": total_scanned,
         "total_records": total_records,
+        "skipped_out_of_year_range": skipped_out_of_year_range,
+        "min_year": min_year,
+        "max_year": max_year,
+        "include_undated": include_undated,
         "max_records": max_records,
         "head_per_type": head_per_type,
+        "tail_per_type": tail_per_type,
         "record_type_counts": dict(sorted(type_counts.items())),
         "invalid_year_counts": dict(sorted(invalid_year_by_type.items())),
         "outputs": outputs,
@@ -543,7 +587,7 @@ def explore_dump(
         "summary": summary,
         "record_types_df": record_types_df,
         "fields_df": fields_df,
-        "head_df": head_df,
+        "snippets_df": snippets_df,
     }
 
 
@@ -565,8 +609,8 @@ def load_exploration(output_dir: Path | str) -> dict[str, object]:
             record_types_df[col] = record_types_df[col].fillna("")
 
     fields_df = pd.read_csv(out_path / "field_coverage_by_type.csv", keep_default_na=False)
-    head_df = pd.read_csv(
-        out_path / "records_head.csv",
+    snippets_df = pd.read_csv(
+        out_path / "records_snippets.csv",
         low_memory=False,
         keep_default_na=False,
     )
@@ -575,24 +619,24 @@ def load_exploration(output_dir: Path | str) -> dict[str, object]:
         "summary": summary,
         "record_types_df": record_types_df,
         "fields_df": fields_df,
-        "head_df": head_df,
+        "snippets_df": snippets_df,
     }
 
 
-def head_by_type(
-    head_df: pd.DataFrame,
+def snippets_by_type(
+    snippets_df: pd.DataFrame,
     record_type: str,
     drop_empty_cols: bool = True,
 ) -> pd.DataFrame:
-    # Filters head_df to a single record_type and optionally drops columns that are completely empty.
-    """Return the head rows for a single record_type, optionally hiding empty columns."""
-    subset = head_df[head_df["record_type"] == record_type].reset_index(drop=True)
+    # Filters snippets_df (head + tail) to a single record_type and optionally drops completely empty columns.
+    """Return the head/tail snippet rows for a single record_type, optionally hiding empty columns."""
+    subset = snippets_df[snippets_df["record_type"] == record_type].reset_index(drop=True)
     if not drop_empty_cols or subset.empty:
         return subset
 
     keep_cols: list[str] = []
     for col in subset.columns:
-        if col in {"record_type", "record_key"}:
+        if col in {"record_type", "snippet_position", "record_key"}:
             keep_cols.append(col)
             continue
         series = subset[col]
