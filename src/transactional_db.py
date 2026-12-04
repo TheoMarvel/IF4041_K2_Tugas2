@@ -150,8 +150,8 @@ def build_ide_bisnis_1_databases(
     ib1_csv: Path | str,
     output_dir: Path | str,
     topics: Sequence[str] = SELECTED_TOPICS,
-    first_n_authors: int | None = 2,
-    last_n_authors: int | None = 2,
+    first_n_authors: int | None = 1,
+    last_n_authors: int | None = 1,
     chunksize: int = 250_000,
     progress_every_chunks: int | None = 20,
 ) -> dict[str, object]:

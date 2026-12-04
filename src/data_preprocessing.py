@@ -686,8 +686,8 @@ def resolve_author(
 
 def select_head_tail_authors(
     authors: Sequence[object],
-    first_n: int | None = 2,
-    last_n: int | None = 2,
+    first_n: int | None = 1,
+    last_n: int | None = 1,
 ) -> list[object]:
     # Keeps only the first N and last N authors in order without duplicating elements on short lists.
     if first_n is not None and first_n < 0:
@@ -716,8 +716,8 @@ def preprocess_dump(
     max_year: int = DEFAULT_MAX_YEAR,
     exclude_corr: bool = False,
     include_extra_tokens: bool = False,
-    first_n_authors: int | None = 2,
-    last_n_authors: int | None = 2,
+    first_n_authors: int | None = 1,
+    last_n_authors: int | None = 1,
     max_records: int | None = None,
     progress_every: int | None = 500_000,
 ) -> dict[str, object]:
