@@ -21,6 +21,7 @@ import json
 import re
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 from typing import Iterator
@@ -683,6 +684,30 @@ def resolve_author(
     return author_id, canonical_name, resolved_orcid
 
 
+def select_head_tail_authors(
+    authors: Sequence[object],
+    first_n: int | None = 2,
+    last_n: int | None = 2,
+) -> list[object]:
+    # Keeps only the first N and last N authors in order without duplicating elements on short lists.
+    if first_n is not None and first_n < 0:
+        raise ValueError("first_n must be >= 0")
+    if last_n is not None and last_n < 0:
+        raise ValueError("last_n must be >= 0")
+    author_list = list(authors)
+    if first_n is None and last_n is None:
+        return author_list
+    head = first_n or 0
+    tail = last_n or 0
+    if head == 0 and tail == 0:
+        return []
+    if len(author_list) <= head + tail:
+        return author_list
+    kept_head = author_list[:head] if head > 0 else []
+    kept_tail = author_list[-tail:] if tail > 0 else []
+    return kept_head + kept_tail
+
+
 def preprocess_dump(
     source: Path | str,
     output_dir: Path | str,
@@ -691,6 +716,8 @@ def preprocess_dump(
     max_year: int = DEFAULT_MAX_YEAR,
     exclude_corr: bool = False,
     include_extra_tokens: bool = False,
+    first_n_authors: int | None = 2,
+    last_n_authors: int | None = 2,
     max_records: int | None = None,
     progress_every: int | None = 500_000,
 ) -> dict[str, object]:
@@ -703,6 +730,10 @@ def preprocess_dump(
             raise ValueError("retrieved_date must use YYYY-MM-DD format") from error
     if min_year > max_year:
         raise ValueError("min_year must be <= max_year")
+    if first_n_authors is not None and first_n_authors < 0:
+        raise ValueError("first_n_authors must be >= 0")
+    if last_n_authors is not None and last_n_authors < 0:
+        raise ValueError("last_n_authors must be >= 0")
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -826,7 +857,12 @@ def preprocess_dump(
                     seen_keys_ib1.add(key_digest)
                 seen_fp_ib1.add(fp_digest)
                 kept_papers_ib1 += 1
-                for author_id, canonical_name, raw_name, resolved_orcid in resolved_authors:
+                ib1_authors = select_head_tail_authors(
+                    resolved_authors,
+                    first_n=first_n_authors,
+                    last_n=last_n_authors,
+                )
+                for author_id, canonical_name, raw_name, resolved_orcid in ib1_authors:  # type: ignore[misc]
                     ib1_writer.writerow(
                         {
                             "record_key": record_key,
@@ -890,6 +926,8 @@ def preprocess_dump(
         "dropped_corr": dropped_corr,
         "ide_bisnis_1": {
             "record_types": ["article", "inproceedings"],
+            "first_n_authors": first_n_authors,
+            "last_n_authors": last_n_authors,
             "papers_kept": kept_papers_ib1,
             "author_rows_written": kept_rows_ib1,
             "duplicates_removed": dropped_dup_ib1,

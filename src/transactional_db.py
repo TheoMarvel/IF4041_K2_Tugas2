@@ -18,7 +18,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from .data_preprocessing import ACM_CCS_TOPICS, _TERM_TO_TOPICS
+from .data_preprocessing import (
+    ACM_CCS_TOPICS,
+    _TERM_TO_TOPICS,
+    select_head_tail_authors,
+)
 
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
@@ -146,10 +150,12 @@ def build_ide_bisnis_1_databases(
     ib1_csv: Path | str,
     output_dir: Path | str,
     topics: Sequence[str] = SELECTED_TOPICS,
+    first_n_authors: int | None = 2,
+    last_n_authors: int | None = 2,
     chunksize: int = 250_000,
     progress_every_chunks: int | None = 20,
 ) -> dict[str, object]:
-    # Builds 8 per-topic transactional DBs for Ide Bisnis 1 with TID=(keyword, year) and items=authors.
+    # Builds 8 per-topic transactional DBs for Ide Bisnis 1 keeping first N + last N authors per paper.
     source_path = Path(ib1_csv)
     if not source_path.is_file():
         raise FileNotFoundError(f"Ide Bisnis 1 CSV not found: {source_path}")
@@ -166,44 +172,67 @@ def build_ide_bisnis_1_databases(
     rows_scanned = 0
     rows_matched = 0
 
+    current_key: str | None = None
+    paper_rows: list[tuple[str, str, str, str, str]] = []
+
+    def _flush_paper(rows: list[tuple[str, str, str, str, str]]) -> None:
+        # Filters one paper's author rows to first N + last N and updates matching topic transactions.
+        nonlocal rows_matched
+        if not rows:
+            return
+        year_val, _, _, raw_kw, raw_topic = rows[0]
+        if not raw_topic or not any(t in raw_topic for t in topic_list):
+            return
+        year_int = _parse_year(year_val)
+        if year_int is None or not raw_kw:
+            return
+        keywords = json.loads(raw_kw)
+        matched_pairs = [
+            (sys.intern(kw), kw_to_topics[kw])
+            for kw in keywords
+            if kw in kw_to_topics
+        ]
+        if not matched_pairs:
+            return
+
+        selected_rows = select_head_tail_authors(rows, first_n=first_n_authors, last_n=last_n_authors)
+        rows_matched += len(selected_rows)
+        for _, author_id, author_name, _, _ in selected_rows:  # type: ignore[misc]
+            if not author_id:
+                continue
+            aid = sys.intern(author_id)
+            if aid not in id_to_name:
+                id_to_name[aid] = author_name or aid
+            for kwi, matched_topics in matched_pairs:
+                tx_key = (kwi, year_int)
+                for topic in matched_topics:
+                    tx_ids[topic][tx_key].add(aid)
+
     for chunk_idx, chunk in enumerate(
         pd.read_csv(
             source_path,
-            usecols=["year", "author_id", "author_name", "keyword", "topic"],
+            usecols=["record_key", "year", "author_id", "author_name", "keyword", "topic"],
             chunksize=chunksize,
             keep_default_na=False,
         ),
         start=1,
     ):
         rows_scanned += len(chunk)
-        topic_series = chunk["topic"]
-        mask = False
-        for t in topic_list:
-            mask = mask | topic_series.str.contains(t, regex=False)
-        filtered = chunk[mask]
-        rows_matched += len(filtered)
-
-        for year_val, author_id, author_name, raw_kw in zip(
-            filtered["year"],
-            filtered["author_id"],
-            filtered["author_name"],
-            filtered["keyword"],
+        for row in zip(
+            chunk["record_key"],
+            chunk["year"],
+            chunk["author_id"],
+            chunk["author_name"],
+            chunk["keyword"],
+            chunk["topic"],
         ):
-            year_int = _parse_year(year_val)
-            if year_int is None or not author_id or not raw_kw:
-                continue
-            keywords = json.loads(raw_kw)
-            aid = sys.intern(author_id)
-            if aid not in id_to_name:
-                id_to_name[aid] = author_name or aid
-            for kw in keywords:
-                matched_topics = kw_to_topics.get(kw)
-                if matched_topics is None:
-                    continue
-                kwi = sys.intern(kw)
-                tx_key = (kwi, year_int)
-                for topic in matched_topics:
-                    tx_ids[topic][tx_key].add(aid)
+            rkey = row[0]
+            payload = (row[1], row[2], row[3], row[4], row[5])
+            if current_key is not None and (rkey != current_key or not rkey):
+                _flush_paper(paper_rows)
+                paper_rows = []
+            current_key = rkey
+            paper_rows.append(payload)
 
         if progress_every_chunks and chunk_idx % progress_every_chunks == 0:
             print(
@@ -211,6 +240,8 @@ def build_ide_bisnis_1_databases(
                 file=sys.stderr,
                 flush=True,
             )
+
+    _flush_paper(paper_rows)
 
     id_to_label = _resolve_author_labels(id_to_name)
     del id_to_name
@@ -236,6 +267,8 @@ def build_ide_bisnis_1_databases(
         "source_file": source_path.name,
         "tid": "keyword_year",
         "item_col": "authors",
+        "first_n_authors": first_n_authors,
+        "last_n_authors": last_n_authors,
         "topics": list(topic_list),
         "rows_scanned": rows_scanned,
         "rows_matched": rows_matched,
