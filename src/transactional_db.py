@@ -2,8 +2,8 @@
 Construct per-topic transactional databases for Ide Bisnis 1 & 2 (`transactional_db.py`).
 
 Builds 8 separate transactional databases (one per selected CS topic):
-- Ide Bisnis 1 (`tx_ib1_<topic>.csv`): `TID = keyword`, items = canonical authors.
-- Ide Bisnis 2 (`tx_ib2_<topic>.csv`): `TID = keyword`, items = canonical conferences.
+- Ide Bisnis 1 (`tx_ib1_<topic>.csv`): `TID = (keyword, year)`, items = canonical authors.
+- Ide Bisnis 2 (`tx_ib2_<topic>.csv`): `TID = (keyword, year)`, items = canonical conferences.
 """
 
 from __future__ import annotations
@@ -60,12 +60,24 @@ def _resolve_author_labels(id_to_name: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _compute_tx_stats(topic: str, tx_map: dict[str, set[str]]) -> dict[str, object]:
-    # Computes summary statistics for one topic's transactional database.
+def _parse_year(year_val: object) -> int | None:
+    # Parses a year cell safely into an integer, returning None if missing or invalid.
+    try:
+        return int(year_val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_tx_stats(
+    topic: str,
+    tx_map: dict[tuple[str, int], set[str]],
+) -> dict[str, object]:
+    # Computes summary statistics for one topic's (keyword, year) transactional database.
     if not tx_map:
         return {
             "topic": topic,
             "transactions": 0,
+            "unique_keywords": 0,
             "unique_items": 0,
             "avg_items_per_tx": 0.0,
             "median_items_per_tx": 0.0,
@@ -82,11 +94,15 @@ def _compute_tx_stats(topic: str, tx_map: dict[str, set[str]]) -> dict[str, obje
     for items in tx_map.values():
         unique_items.update(items)
 
-    top_tid, top_items = max(tx_map.items(), key=lambda kv: (len(kv[1]), kv[0]))
+    (top_kw, top_year), top_items = max(
+        tx_map.items(),
+        key=lambda kv: (len(kv[1]), kv[0][0], kv[0][1]),
+    )
     tx_len_1 = sum(1 for n in lengths if n == 1)
     return {
         "topic": topic,
         "transactions": len(tx_map),
+        "unique_keywords": len({kw for kw, _ in tx_map}),
         "unique_items": len(unique_items),
         "avg_items_per_tx": round(sum(lengths) / len(lengths), 2),
         "median_items_per_tx": round(float(statistics.median(lengths)), 2),
@@ -94,24 +110,32 @@ def _compute_tx_stats(topic: str, tx_map: dict[str, set[str]]) -> dict[str, obje
         "max_items": max(lengths),
         "tx_len_1": tx_len_1,
         "tx_len_ge_2": len(lengths) - tx_len_1,
-        "top_tid": top_tid,
+        "top_tid": f"{top_kw} | {top_year}",
         "top_tid_items": len(top_items),
     }
 
 
 def _write_topic_tx_csv(
     path: Path,
-    tx_map: dict[str, set[str]],
+    tx_map: dict[tuple[str, int], set[str]],
     item_col: str,
 ) -> None:
     # Writes one topic's transactional database CSV sorted by itemset size descending.
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=("tid", "num_items", item_col))
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=("tid", "keyword", "year", "num_items", item_col),
+        )
         writer.writeheader()
-        for tid, items in sorted(tx_map.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        for (kw, year), items in sorted(
+            tx_map.items(),
+            key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1]),
+        ):
             writer.writerow(
                 {
-                    "tid": tid,
+                    "tid": f"{kw} | {year}",
+                    "keyword": kw,
+                    "year": year,
                     "num_items": len(items),
                     item_col: json.dumps(sorted(items), ensure_ascii=False),
                 }
@@ -125,7 +149,7 @@ def build_ide_bisnis_1_databases(
     chunksize: int = 250_000,
     progress_every_chunks: int | None = 20,
 ) -> dict[str, object]:
-    # Builds 8 per-topic transactional DBs for Ide Bisnis 1 (TID=keyword, items=authors).
+    # Builds 8 per-topic transactional DBs for Ide Bisnis 1 with TID=(keyword, year) and items=authors.
     source_path = Path(ib1_csv)
     if not source_path.is_file():
         raise FileNotFoundError(f"Ide Bisnis 1 CSV not found: {source_path}")
@@ -137,7 +161,7 @@ def build_ide_bisnis_1_databases(
 
     print(f"Building IB1 transactional DBs from {source_path.name} ...", file=sys.stderr, flush=True)
 
-    tx_ids: dict[str, dict[str, set[str]]] = {t: defaultdict(set) for t in topic_list}
+    tx_ids: dict[str, dict[tuple[str, int], set[str]]] = {t: defaultdict(set) for t in topic_list}
     id_to_name: dict[str, str] = {}
     rows_scanned = 0
     rows_matched = 0
@@ -145,7 +169,7 @@ def build_ide_bisnis_1_databases(
     for chunk_idx, chunk in enumerate(
         pd.read_csv(
             source_path,
-            usecols=["author_id", "author_name", "keyword", "topic"],
+            usecols=["year", "author_id", "author_name", "keyword", "topic"],
             chunksize=chunksize,
             keep_default_na=False,
         ),
@@ -159,12 +183,14 @@ def build_ide_bisnis_1_databases(
         filtered = chunk[mask]
         rows_matched += len(filtered)
 
-        for author_id, author_name, raw_kw in zip(
+        for year_val, author_id, author_name, raw_kw in zip(
+            filtered["year"],
             filtered["author_id"],
             filtered["author_name"],
             filtered["keyword"],
         ):
-            if not author_id or not raw_kw:
+            year_int = _parse_year(year_val)
+            if year_int is None or not author_id or not raw_kw:
                 continue
             keywords = json.loads(raw_kw)
             aid = sys.intern(author_id)
@@ -175,8 +201,9 @@ def build_ide_bisnis_1_databases(
                 if matched_topics is None:
                     continue
                 kwi = sys.intern(kw)
+                tx_key = (kwi, year_int)
                 for topic in matched_topics:
-                    tx_ids[topic][kwi].add(aid)
+                    tx_ids[topic][tx_key].add(aid)
 
         if progress_every_chunks and chunk_idx % progress_every_chunks == 0:
             print(
@@ -192,8 +219,8 @@ def build_ide_bisnis_1_databases(
     summary_rows: list[dict[str, object]] = []
     for topic in topic_list:
         labeled_map = {
-            kw: {id_to_label[aid] for aid in aids}
-            for kw, aids in tx_ids[topic].items()
+            tx_key: {id_to_label[aid] for aid in aids}
+            for tx_key, aids in tx_ids[topic].items()
         }
         tx_ids[topic].clear()
         csv_file = out_path / f"tx_ib1_{topic}.csv"
@@ -207,7 +234,7 @@ def build_ide_bisnis_1_databases(
     manifest: dict[str, object] = {
         "ide_bisnis": "ide_bisnis_1",
         "source_file": source_path.name,
-        "tid": "keyword",
+        "tid": "keyword_year",
         "item_col": "authors",
         "topics": list(topic_list),
         "rows_scanned": rows_scanned,
@@ -232,7 +259,7 @@ def build_ide_bisnis_2_databases(
     chunksize: int = 250_000,
     progress_every_chunks: int | None = 10,
 ) -> dict[str, object]:
-    # Builds 8 per-topic transactional DBs for Ide Bisnis 2 (TID=keyword, items=conferences).
+    # Builds 8 per-topic transactional DBs for Ide Bisnis 2 with TID=(keyword, year) and items=conferences.
     source_path = Path(ib2_csv)
     if not source_path.is_file():
         raise FileNotFoundError(f"Ide Bisnis 2 CSV not found: {source_path}")
@@ -244,14 +271,14 @@ def build_ide_bisnis_2_databases(
 
     print(f"Building IB2 transactional DBs from {source_path.name} ...", file=sys.stderr, flush=True)
 
-    tx_venues: dict[str, dict[str, set[str]]] = {t: defaultdict(set) for t in topic_list}
+    tx_venues: dict[str, dict[tuple[str, int], set[str]]] = {t: defaultdict(set) for t in topic_list}
     rows_scanned = 0
     rows_matched = 0
 
     for chunk_idx, chunk in enumerate(
         pd.read_csv(
             source_path,
-            usecols=["venue", "keyword", "topic"],
+            usecols=["year", "venue", "keyword", "topic"],
             chunksize=chunksize,
             keep_default_na=False,
         ),
@@ -265,8 +292,13 @@ def build_ide_bisnis_2_databases(
         filtered = chunk[mask]
         rows_matched += len(filtered)
 
-        for venue, raw_kw in zip(filtered["venue"], filtered["keyword"]):
-            if not venue or not raw_kw:
+        for year_val, venue, raw_kw in zip(
+            filtered["year"],
+            filtered["venue"],
+            filtered["keyword"],
+        ):
+            year_int = _parse_year(year_val)
+            if year_int is None or not venue or not raw_kw:
                 continue
             keywords = json.loads(raw_kw)
             vi = sys.intern(venue)
@@ -275,8 +307,9 @@ def build_ide_bisnis_2_databases(
                 if matched_topics is None:
                     continue
                 kwi = sys.intern(kw)
+                tx_key = (kwi, year_int)
                 for topic in matched_topics:
-                    tx_venues[topic][kwi].add(vi)
+                    tx_venues[topic][tx_key].add(vi)
 
         if progress_every_chunks and chunk_idx % progress_every_chunks == 0:
             print(
@@ -299,7 +332,7 @@ def build_ide_bisnis_2_databases(
     manifest: dict[str, object] = {
         "ide_bisnis": "ide_bisnis_2",
         "source_file": source_path.name,
-        "tid": "keyword",
+        "tid": "keyword_year",
         "item_col": "conferences",
         "topics": list(topic_list),
         "rows_scanned": rows_scanned,
@@ -346,9 +379,9 @@ def load_topic_transactions(
     rows: list[dict[str, object]] = []
     with path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
-        if reader.fieldnames is None or len(reader.fieldnames) < 3:
+        if reader.fieldnames is None or len(reader.fieldnames) < 5:
             raise ValueError(f"Unexpected transactional CSV header in {path}")
-        item_col = reader.fieldnames[2]
+        item_col = reader.fieldnames[4]
         for idx, row in enumerate(reader):
             if nrows is not None and idx >= nrows:
                 break
@@ -356,6 +389,8 @@ def load_topic_transactions(
             rows.append(
                 {
                     "tid": row["tid"],
+                    "keyword": row["keyword"],
+                    "year": int(row["year"]),
                     "num_items": int(row["num_items"]),
                     item_col: items_val,
                 }
@@ -368,12 +403,12 @@ def preview_topic_transactions(
     nrows: int = 5,
     max_items_preview: int = 5,
 ) -> pd.DataFrame:
-    # Returns a compact preview DataFrame showing top TIDs and a truncated sample of items.
+    # Returns a compact preview DataFrame showing top (keyword, year) TIDs and truncated item samples.
     df = load_topic_transactions(csv_path, nrows=nrows, parse_items=True)
     if df.empty:
         return df
 
-    item_col = df.columns[2]
+    item_col = df.columns[4]
 
     def _format_preview(items: list[str]) -> str:
         # Formats an item list as a short readable string with an overflow count.
@@ -384,6 +419,8 @@ def preview_topic_transactions(
     return pd.DataFrame(
         {
             "tid": df["tid"],
+            "keyword": df["keyword"],
+            "year": df["year"],
             "num_items": df["num_items"],
             f"{item_col}_sample": df[item_col].map(_format_preview),
         }
