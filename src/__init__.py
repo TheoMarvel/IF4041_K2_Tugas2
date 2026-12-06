@@ -1,4 +1,5 @@
 from . import (
+    algorithm_comparison,
     association_rule,
     data_exploration,
     data_preprocessing,
@@ -7,6 +8,7 @@ from . import (
 )
 
 __all__ = [
+    "algorithm_comparison",
     "association_rule",
     "data_exploration",
     "data_preprocessing",
